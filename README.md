@@ -33,10 +33,12 @@ from the plugin's skill picker. Both names run the same external audit.
   reviews; approval uses the private script. Models and settings live in
   [Reviewer configuration](skills/external-audit/SKILL.md#reviewer-configuration).
   The runtime must support the configured providers and settings.
-- `ship-it` Commit and push each iteration, open a draft PR,
+- `build-it` Commit and push each iteration, open a draft PR,
   finish simplicity and performance sweeps before external auditing, and drive
-  the approved PR to a mergeable state. Requires `core:pr-style` for the final
-  title and description rewrite.
+  the approved PR to a mergeable state. It does not merge. Requires
+  `core:pr-style` for the final title and description rewrite.
+- `ship-it` Run `build-it`, then merge the mergeable PR. Never merges a
+  release-me PR.
 - `self-improvement` Research and propose improvements to the user's local
   Claude Code instructions. This skill remains specific to Claude Code.
 
