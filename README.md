@@ -33,6 +33,8 @@ from the plugin's skill picker. Both names run the same external audit.
   reviews; approval uses the private script. Models and settings live in
   [Reviewer configuration](skills/external-audit/SKILL.md#reviewer-configuration).
   The runtime must support the configured providers and settings.
+  Each review uses a Tech Lead standard, grades the reviewed scope
+  A–F for production readiness, and proposes exact git diffs for corrections.
 - `build-it` Commit and push each iteration, open a draft PR,
   finish simplicity and performance sweeps before external auditing, and drive
   the approved PR to a mergeable state. It does not merge. Requires
