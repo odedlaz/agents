@@ -42,32 +42,8 @@ if ! payload=$(jq -cse '
 fi
 reviewed_head=$(jq -r '.commit_id' <<< "$payload")
 
-unset API_KEY
-# shellcheck source=/dev/null
-if ! source "$script_dir/.env" >/dev/null 2>&1; then
-  echo "Could not load .env beside the request-changes script." >&2
-  exit 1
-fi
-set +x +v
-api_keys=()
-remaining=${API_KEY:-}
-while :; do
-  key=${remaining%%,*}
-  key=${key#"${key%%[![:space:]]*}"}
-  key=${key%"${key##*[![:space:]]}"}
-  if [[ -z $key ]]; then
-    echo "API_KEY must contain one PAT or a comma-separated list without empty entries." >&2
-    exit 1
-  fi
-  api_keys+=("$key")
-  [[ $remaining == *,* ]] || break
-  remaining=${remaining#*,}
-done
-export GH_TOKEN="${api_keys[RANDOM % ${#api_keys[@]}]}"
-export GH_HOST=github.com
-unset GH_DEBUG
-
-reviewer=$(gh api --hostname github.com user --jq .login)
+# shellcheck source=reviewer.sh
+source "$script_dir/reviewer.sh"
 details=$(gh api --hostname github.com "repos/$repo/pulls/$number" \
   --jq '[.user.login, .state, .head.sha] | @tsv')
 IFS=$'\t' read -r author state head_sha <<< "$details"
@@ -84,6 +60,6 @@ if [[ $reviewer == "$author" ]]; then
   exit 1
 fi
 
-printf '%s\n' "$payload" | gh api --hostname github.com --method POST \
+jq -c --arg marker "$review_marker" '.body += ("\n\n" + $marker)' <<< "$payload" | gh api --hostname github.com --method POST \
   "repos/$repo/pulls/$number/reviews" --input - \
   --jq '{url: .html_url, reviewer: .user.login, state, commit_id}'

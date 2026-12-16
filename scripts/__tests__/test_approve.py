@@ -17,6 +17,7 @@ class ApproveTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="approve-test-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        shutil.copy2(SCRIPT.with_name("reviewer.sh"), self.root)
         self.script = self.root / "approve"
         shutil.copy2(SCRIPT, self.script)
         self.config = self.root / ".env"
@@ -42,7 +43,13 @@ if 'POST' in args:
         sys.exit(1)
     print(json.dumps({'reviewer': 'auditor', 'state': 'APPROVED'}))
 elif 'user' in args:
-    print('auditor')
+    print(os.environ['GH_TOKEN'].split('-')[-1] if os.environ.get('DISTINCT_USERS') else 'auditor')
+elif '--paginate' in args:
+    assert 'repos/example/repo/pulls/123/reviews?per_page=100' in args
+    if os.environ.get('FAIL_HISTORY'):
+        sys.exit(1)
+    os.execlp('jq', 'jq', '-nr', '--argjson', 'reviews', os.environ.get('HISTORY', '[]'),
+              '$reviews | ' + args[args.index('--jq') + 1])
 else:
     print(os.environ.get('AUDIT_TEST_AUTHOR', 'author') + '\\t' +
           os.environ.get('AUDIT_TEST_STATE', 'open') + '\\t' +
@@ -50,10 +57,9 @@ else:
 """)
         mock.chmod(0o755)
 
-    def run_script(self, seed=0):
+    def run_script(self):
         return subprocess.run(
-            ["/bin/bash", "-c", 'RANDOM=$1; source "$2" "$3"', "approve-test",
-             str(seed), str(self.script), URL],
+            ["/bin/bash", str(self.script), URL],
             env=self.env, capture_output=True, text=True,
         )
 
@@ -64,28 +70,40 @@ else:
     def test_keeps_legacy_single_token_support(self):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.tokens(), ["synthetic-legacy"] * 3)
+        self.assertEqual(self.tokens(), ["synthetic-legacy"] * 4)
         self.assertNotIn("synthetic-legacy", result.stdout + result.stderr)
 
-    def test_randomly_selects_one_csv_token_for_the_whole_invocation(self):
+    def test_reuses_first_legacy_reviewer_then_prefers_marked_account(self):
         self.config.write_text('API_KEY="synthetic-one, synthetic-two ,synthetic-three"\n')
-        selected = set()
-        for seed in range(8):
-            with self.subTest(seed=seed):
-                result = self.run_script(seed)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                tokens = self.tokens()[-3:]
-                self.assertEqual(len(set(tokens)), 1)
-                self.assertIn(tokens[0], {"synthetic-one", "synthetic-two", "synthetic-three"})
-                selected.add(tokens[0])
-                self.assertNotIn("synthetic-", result.stdout + result.stderr)
-        self.assertEqual(selected, {"synthetic-one", "synthetic-two", "synthetic-three"})
+        self.env["DISTINCT_USERS"] = "1"
+        history = [{"user": {"login": name}, "state": state} for name, state in
+                   [("other", "APPROVED"), ("one", "COMMENTED"), ("two", "CHANGES_REQUESTED"),
+                    ("one", "APPROVED")]]
+        for expected in ("two", "three"):
+            self.env["HISTORY"] = json.dumps(history)
+            result = self.run_script()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.tokens()[-2:], ["synthetic-" + expected] * 2)
+            self.assertNotIn("synthetic-", result.stdout + result.stderr)
+            history.extend({"user": {"login": name}, "state": "DISMISSED",
+                            "body": "Review\n\n<!-- external-audit:reviewer -->"}
+                           for name in ("three", "one"))
+
+    def test_missing_reviewer_or_failed_history_never_posts(self):
+        missing = [{"user": {"login": "missing"}, "state": "CHANGES_REQUESTED",
+                    "body": "<!-- external-audit:reviewer -->"}]
+        for env in ({"HISTORY": json.dumps(missing)}, {"FAIL_HISTORY": "1"}):
+            self.env.update(env)
+            result = self.run_script()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((self.root / "posted").exists())
+            self.env.pop(next(iter(env)))
 
     def test_trims_a_single_token(self):
         self.config.write_text('API_KEY=" synthetic-one "\n')
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.tokens(), ["synthetic-one"] * 3)
+        self.assertEqual(self.tokens(), ["synthetic-one"] * 4)
 
     def test_rejects_empty_csv_entries_before_contacting_github(self):
         for value in ["", " ", ",synthetic-one", "synthetic-one,", "synthetic-one,,synthetic-two"]:
@@ -119,7 +137,7 @@ else:
         self.env["AUDIT_TEST_FAIL_POST"] = "1"
         result = self.run_script()
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(len(self.tokens()), 3)
+        self.assertEqual(len(self.tokens()), 5)
         self.assertIn("API unavailable", result.stderr)
 
     def test_rejects_missing_dotenv(self):

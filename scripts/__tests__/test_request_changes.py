@@ -17,6 +17,7 @@ class RequestChangesTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="request-changes-test-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        shutil.copy2(SCRIPT.with_name("reviewer.sh"), self.root)
         (self.root / ".env").write_text("API_KEY=synthetic-review-token\n")
         self.env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
                         AUDIT_TEST_ROOT=str(self.root), AUDIT_TEST_HEAD=HEAD)
@@ -33,6 +34,9 @@ args = sys.argv[1:]
 if 'POST' in args:
     assert 'repos/example/repo/pulls/123/reviews' in args
     assert args[args.index('--hostname') + 1] == 'github.com'
+    if 'event=APPROVE' in args:
+        assert 'body=<!-- external-audit:reviewer -->' in args
+        sys.exit(0)
     assert args[args.index('--input') + 1] == '-'
     payload = json.load(sys.stdin)
     (root / 'posted.json').write_text(json.dumps(payload))
@@ -42,7 +46,12 @@ if 'POST' in args:
     print(json.dumps({'url': 'https://github.com/example/repo/pull/123#pullrequestreview-1',
                       'reviewer': 'auditor', 'state': 'CHANGES_REQUESTED', 'commit_id': payload['commit_id']}))
 elif 'user' in args:
-    print('auditor')
+    print(os.environ['GH_TOKEN'].split('-')[-1] if os.environ.get('DISTINCT_USERS') else 'auditor')
+elif '--paginate' in args:
+    assert 'repos/example/repo/pulls/123/reviews?per_page=100' in args
+    if os.environ.get('FAIL_HISTORY'):
+        sys.exit(1)
+    print(os.environ.get('HISTORY', ''))
 else:
     print(os.environ.get('AUDIT_TEST_AUTHOR', 'author') + '\t' +
           os.environ.get('AUDIT_TEST_STATE', 'open') + '\t' + os.environ['AUDIT_TEST_HEAD'])
@@ -54,7 +63,7 @@ else:
                                      {"path": "src/cache.ts", "line": 5, "side": "LEFT",
                                       "body": "`stale-entry` Major: invalidate stale entries."}]}
 
-    def run_script(self, payload=None, stdin=False, url=URL, raw=None, seed=0):
+    def run_script(self, payload=None, stdin=False, url=URL, raw=None):
         self.assertTrue(SCRIPT.is_file(), "The request-changes executable must exist")
         executable = self.root / "request-changes"
         shutil.copy2(SCRIPT, executable)
@@ -62,24 +71,30 @@ else:
         target = "-" if stdin else str(self.root / "review.json")
         if not stdin:
             Path(target).write_text(content)
-        return subprocess.run(["/bin/bash", "-c", 'RANDOM=$1; source "$2" "$3" "$4"',
-                               "request-changes-test", str(seed), str(executable), url, target],
+        return subprocess.run(["/bin/bash", str(executable), url, target],
                               input=content if stdin else None,
                               env=self.env, capture_output=True, text=True)
 
-    def test_randomly_selects_one_csv_token_for_the_whole_invocation(self):
-        (self.root / ".env").write_text('API_KEY="synthetic-one, synthetic-two ,synthetic-three"\n')
-        self.env['AUDIT_TEST_TOKENS'] = 'synthetic-one,synthetic-two,synthetic-three'
-        selected = set()
-        for seed in range(8):
-            with self.subTest(seed=seed):
-                result = self.run_script(seed=seed)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                tokens = [json.loads(line) for line in (self.root / 'tokens.jsonl').read_text().splitlines()][-3:]
-                self.assertEqual(len(set(tokens)), 1)
-                selected.add(tokens[0])
-                self.assertNotIn('synthetic-', result.stdout + result.stderr)
-        self.assertEqual(selected, {'synthetic-one', 'synthetic-two', 'synthetic-three'})
+    def test_same_reviewer_across_changes_new_commits_and_approval(self):
+        keys = ["synthetic-one", "synthetic-two", "synthetic-three"]
+        self.env.update(DISTINCT_USERS="1", AUDIT_TEST_TOKENS=",".join(keys))
+        config = self.root / ".env"
+        config.write_text("API_KEY=" + ",".join(keys) + "\n")
+        first = self.run_script()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        log = self.root / "tokens.jsonl"
+        selected = json.loads(log.read_text().splitlines()[-1])
+        config.write_text("API_KEY=" + ",".join(reversed(keys)) + "\n")
+        self.env["AUDIT_TEST_HEAD"] = self.payload["commit_id"] = "b" * 40
+        again = self.run_script()
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(json.loads(log.read_text().splitlines()[-1]), selected)
+        self.env["HISTORY"] = selected.split("-")[-1] + "\ttrue"
+        shutil.copy2(SCRIPT.with_name("approve"), self.root)
+        result = subprocess.run(["/bin/bash", str(self.root / "approve"), URL],
+                                env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(log.read_text().splitlines()[-1]), selected)
 
     def test_rejects_empty_csv_entries_before_contacting_github(self):
         for value in ['', ' ', ',synthetic-one', 'synthetic-one,', 'synthetic-one,,synthetic-two']:
@@ -94,7 +109,8 @@ else:
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         posted = json.loads((self.root / "posted.json").read_text())
-        self.assertEqual(posted, dict(self.payload, event="REQUEST_CHANGES"))
+        self.assertEqual(posted, dict(self.payload, event="REQUEST_CHANGES",
+                                     body=self.payload["body"] + "\n\n<!-- external-audit:reviewer -->"))
         self.assertEqual(json.loads(result.stdout)["state"], "CHANGES_REQUESTED")
         self.assertNotIn("synthetic-review-token", result.stdout + result.stderr)
 

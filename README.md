@@ -100,8 +100,18 @@ These controls do not guarantee token savings.
 
 `external-audit/approve` and `external-audit/request-changes` load credentials
 from the same adjacent `.env`. `API_KEY` accepts one PAT or a comma-separated list.
-Each script randomly selects one PAT per invocation and uses it for all GitHub
-calls. Spaces around entries are trimmed; empty entries are rejected.
+Spaces around entries are trimmed and empty entries are rejected.
+
+Both scripts use the same reviewer for the lifetime of a PR. On a new PR,
+the repository and PR number select an account from the sorted reviewer logins.
+Each review includes a hidden HTML marker so later runs can recover the first
+audit reviewer from GitHub, even after a token rotation or list change.
+If that account is missing, publication stops. Keep all configured PATs valid
+because each run checks their account identities.
+
+For older PRs without a marker, the first configured account that approved or
+requested changes (including a dismissed review) wins. This can include a
+manual review. Other accounts' existing requests remain outstanding.
 
 ```dotenv
 API_KEY="PAT_ONE,PAT_TWO,PAT_THREE"
