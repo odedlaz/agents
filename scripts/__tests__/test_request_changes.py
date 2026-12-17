@@ -46,6 +46,12 @@ if 'POST' in args:
     print(json.dumps({'url': 'https://github.com/example/repo/pull/123#pullrequestreview-1',
                       'reviewer': 'auditor', 'state': 'CHANGES_REQUESTED', 'commit_id': payload['commit_id']}))
 elif 'user' in args:
+    if os.environ['GH_TOKEN'] == 'synthetic-expired':
+        if '--include' in args:
+            print('HTTP/1.1 401 Unauthorized')
+        sys.exit(1)
+    if '--include' in args:
+        print('HTTP/1.1 200 OK\\n')
     print(os.environ['GH_TOKEN'].split('-')[-1] if os.environ.get('DISTINCT_USERS') else 'auditor')
 elif '--paginate' in args:
     assert 'repos/example/repo/pulls/123/reviews?per_page=100' in args
@@ -104,6 +110,15 @@ else:
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse((self.root / 'tokens.jsonl').exists())
                 self.assertNotIn('synthetic-', result.stdout + result.stderr)
+
+    def test_401_before_new_review_uses_valid_token_for_history_and_submission(self):
+        keys = "synthetic-expired,synthetic-valid"
+        (self.root / ".env").write_text("API_KEY=" + keys + "\n")
+        self.env["AUDIT_TEST_TOKENS"] = keys
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = (self.root / "tokens.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(line) for line in calls], ["synthetic-expired"] + ["synthetic-valid"] * 4)
 
     def test_submits_inline_review_with_private_token(self):
         result = self.run_script()

@@ -106,12 +106,15 @@ Both scripts use the same reviewer for the lifetime of a PR. On a new PR,
 the repository and PR number select an account from the sorted reviewer logins.
 Each review includes a hidden HTML marker so later runs can recover the first
 audit reviewer from GitHub, even after a token rotation or list change.
-If that account is missing, publication stops. Keep all configured PATs valid
-because each run checks their account identities.
+If that account is missing, publication stops. During the account lookup,
+the scripts skip tokens that GitHub rejects with HTTP 401. Other lookup
+failures stop the run. Neither script retries a submission with another token.
 
 For older PRs without a marker, the first configured account that approved or
 requested changes (including a dismissed review) wins. This can include a
-manual review. Other accounts' existing requests remain outstanding.
+manual review. If any token returned 401, the scripts cannot tell whether
+it belonged to an earlier reviewer. They require a valid token for the first
+reviewer with a verdict or stop. Other accounts' existing requests remain outstanding.
 
 ```dotenv
 API_KEY="PAT_ONE,PAT_TWO,PAT_THREE"

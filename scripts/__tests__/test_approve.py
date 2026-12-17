@@ -43,8 +43,17 @@ if 'POST' in args:
         sys.exit(1)
     print(json.dumps({'reviewer': 'auditor', 'state': 'APPROVED'}))
 elif 'user' in args:
+    if os.environ['GH_TOKEN'] == 'synthetic-expired':
+        status = os.environ.get('LOOKUP_STATUS', '401')
+        if '--include' in args:
+            print('HTTP/2.0 ' + status + ' Error')
+        print('Rejected synthetic-expired', file=sys.stderr)
+        sys.exit(1)
+    if '--include' in args:
+        print('HTTP/2.0 200 OK\\n')
     print(os.environ['GH_TOKEN'].split('-')[-1] if os.environ.get('DISTINCT_USERS') else 'auditor')
 elif '--paginate' in args:
+    assert os.environ['GH_TOKEN'] != 'synthetic-expired'
     assert 'repos/example/repo/pulls/123/reviews?per_page=100' in args
     if os.environ.get('FAIL_HISTORY'):
         sys.exit(1)
@@ -104,6 +113,57 @@ else:
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.tokens(), ["synthetic-one"] * 4)
+
+    def test_401_does_not_displace_the_recorded_reviewer(self):
+        self.env["DISTINCT_USERS"] = "1"
+        self.env["HISTORY"] = json.dumps([
+            {"user": {"login": "other"}, "state": "APPROVED"},
+            {"user": {"login": "one"}, "state": "CHANGES_REQUESTED",
+             "body": "<!-- external-audit:reviewer -->"}])
+        for keys in ("expired,two,one", "two,expired,one", "one,two,expired"):
+            with self.subTest(keys=keys):
+                self.config.write_text("API_KEY=synthetic-" + keys.replace(",", ",synthetic-") + "\n")
+                result = self.run_script()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.tokens()[-2:], ["synthetic-one"] * 2)
+                self.assertNotIn("synthetic-", result.stdout + result.stderr)
+
+    def test_401_with_legacy_history_keeps_first_reviewer_or_stops(self):
+        self.env["DISTINCT_USERS"] = "1"
+        self.env["HISTORY"] = json.dumps([{"user": {"login": login}, "state": "CHANGES_REQUESTED"}
+                                         for login in ("first", "second")])
+        for keys in ("synthetic-expired,synthetic-second", "synthetic-expired,synthetic-other"):
+            self.config.write_text("API_KEY=" + keys + "\n")
+            result = self.run_script()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((self.root / "posted").exists())
+        self.config.write_text("API_KEY=synthetic-expired,synthetic-first\n")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.tokens()[-3:], ["synthetic-first"] * 3)
+
+    def test_401_does_not_allow_fallback_from_a_missing_marked_reviewer(self):
+        self.config.write_text("API_KEY=synthetic-other,synthetic-expired\n")
+        self.env["DISTINCT_USERS"] = "1"
+        self.env["HISTORY"] = json.dumps([
+            {"user": {"login": "other"}, "state": "APPROVED"},
+            {"user": {"login": "original"}, "state": "CHANGES_REQUESTED",
+             "body": "<!-- external-audit:reviewer -->"}])
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("original external-audit reviewer is unavailable", result.stderr)
+        self.assertFalse((self.root / "posted").exists())
+
+    def test_failed_identity_lookup_never_leaks_or_posts(self):
+        for status, keys in (("401", "synthetic-expired"), ("403", "synthetic-expired,synthetic-one"),
+                             ("500", "synthetic-one,synthetic-expired")):
+            with self.subTest(status=status):
+                self.config.write_text("API_KEY=" + keys + "\n")
+                self.env["LOOKUP_STATUS"] = status
+                result = self.run_script()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((self.root / "posted").exists())
+                self.assertNotIn("synthetic-", result.stdout + result.stderr)
 
     def test_rejects_empty_csv_entries_before_contacting_github(self):
         for value in ["", " ", ",synthetic-one", "synthetic-one,", "synthetic-one,,synthetic-two"]:

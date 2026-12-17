@@ -29,15 +29,35 @@ review_marker='<!-- external-audit:reviewer -->'
 
 # Resolve accounts so rotating a PAT or reordering the list preserves identity.
 logins=()
+valid_keys=()
+rejected=false
 for key in "${api_keys[@]}"; do
-  login=$(GH_TOKEN="$key" gh api --hostname github.com user --jq .login)
-  [[ -n $login ]] || { echo "Could not identify reviewer." >&2; exit 1; }
+  # Only a 401 identifies a rejected credential. Do not change reviewer
+  # selection on a network error, permission failure or rate limit.
+  if ! response=$(GH_TOKEN="$key" gh api --hostname github.com user --include --jq .login 2>/dev/null); then
+    if [[ $response =~ ^HTTP/[^[:space:]]+[[:space:]]401[[:space:]] ]]; then
+      rejected=true
+      continue
+    fi
+    echo "GitHub reviewer lookup failed. Check connectivity, permissions and rate limits." >&2
+    exit 1
+  fi
+  login=${response##*$'\n'}
+  [[ -n $login && $login != null && $login != *[[:space:]]* ]] || { echo "Could not identify reviewer." >&2; exit 1; }
   logins+=("$login")
+  valid_keys+=("$key")
 done
+if [[ ${#logins[@]} -eq 0 ]]; then
+  echo "GitHub rejected all configured reviewer credentials (HTTP 401)." >&2
+  exit 1
+fi
+if [[ $rejected == true ]]; then
+  echo "GitHub rejected a reviewer credential (HTTP 401). Skipping invalid credentials." >&2
+fi
 
 # GitHub returns reviews oldest first. Prefer our first marked review, then
 # a configured account's pre-marker verdict for PRs already under audit.
-history=$(GH_TOKEN="${api_keys[0]}" gh api --hostname github.com --paginate \
+history=$(GH_TOKEN="${valid_keys[0]}" gh api --hostname github.com --paginate \
   "repos/$repo/pulls/$number/reviews?per_page=100" \
   --jq ".[] | select(.state == \"APPROVED\" or .state == \"CHANGES_REQUESTED\" or .state == \"DISMISSED\")
     | [.user.login, ((.body // \"\") | endswith(\"$review_marker\"))] | @tsv")
@@ -48,6 +68,12 @@ while IFS=$'\t' read -r login marked; do
     break
   fi
   if [[ -z $reviewer && -n $login ]]; then
+    # An unidentified token could belong to the first legacy reviewer.
+    # Pin that login unless a later marker identifies the original account.
+    if [[ $rejected == true ]]; then
+      reviewer=$login
+      continue
+    fi
     for candidate in "${logins[@]}"; do
       if [[ $candidate == "$login" ]]; then
         reviewer=$login
@@ -66,7 +92,7 @@ fi
 unset GH_TOKEN
 for i in "${!logins[@]}"; do
   if [[ ${logins[i]} == "$reviewer" ]]; then
-    export GH_TOKEN="${api_keys[i]}"
+    export GH_TOKEN="${valid_keys[i]}"
     break
   fi
 done
